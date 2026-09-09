@@ -117,7 +117,7 @@ if __name__=="__main__":
         r = ref if est.shape[-1] == ref.shape[-1] else ref[:, 1:-1]
         d = est - r
         results.append((off, d.abs().mean().item(), d.mean().item(), d.std().item()))
-        print(f"offset {off:+d}:  MAE {results[-1][1]:.4f}   bias {results[-1][2]:+.4f}   spread {results[-1][3]:.4f}")
+        print(f"offset {off:d}:  MAE {results[-1][1]:.4f}   bias {results[-1][2]:+.4f}   spread {results[-1][3]:.4f}")
 
     best = min(results, key=lambda t: t[1])
     print(f"\nbest offset {best[0]:+d}  (MAE {best[1]:.4f})")
@@ -125,3 +125,32 @@ if __name__=="__main__":
     est = band_vectors(best[0])
     r = ref if est.shape[-1] == ref.shape[-1] else ref[:, 1:-1]
     print("per-band mean error:", (est - r).mean(dim=0))
+
+
+    svr = vl.SVR_MOS()
+    fv = torch.tensor([list(similarity_result.fvnsim)], dtype=torch.float64)
+    print(f"{svr.predict(fv).item():.16f}")
+
+    # --- production path: patchify tiling from frame 0 --------------------------
+    nsim_prod = vlosst.calc_NSIM(vlosst.patchify(Ggram_p), vlosst.patchify(Ggram_t))
+    assert nsim_prod.shape[-2] == 32, "calc_NSIM must emit 32 bands for the SVR — re-enable the padding in loc"
+    fv_prod = nsim_prod.mean(dim=(-1, -3))                        # (B, 32)
+
+    # --- reference-aligned path: ViSQOL's own patch starts ----------------------
+    starts = [round(ps.ref_patch_start_time / FRAME_S) + best[0]
+            for ps in similarity_result.patch_sims]
+    P_p = torch.stack([Ggram_p[..., i:i+PLEN] for i in starts], dim=1)
+    P_t = torch.stack([Ggram_t[..., i:i+PLEN] for i in starts], dim=1)
+    fv_ref = vlosst.calc_NSIM(P_p, P_t).mean(dim=(-1, -3))        # (B, 32)
+
+    # --- compare ----------------------------------------------------------------
+    fv_visqol = torch.tensor([list(similarity_result.fvnsim)], dtype=torch.float64)
+
+    for name, fv in (("production", fv_prod), ("ref-aligned", fv_ref), ("ViSQOL", fv_visqol)):
+        fv = fv.double()
+        mos = svr.predict(fv).item()
+        d = (fv - fv_visqol).abs().mean().item()
+        print(f"{name:12s}  MOS {mos:7.4f}   vnsim {fv.mean():.4f}   fv MAE {d:.4f}")
+
+    print(f"\nreference moslqo {similarity_result.moslqo:.4f}")
+    print("fv_ref:", fv_ref.squeeze())

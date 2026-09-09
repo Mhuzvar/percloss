@@ -156,7 +156,7 @@ class ViSQOLoss(torch.nn.Module):
         w = self.nsim_win.to(x.dtype)
 
         def loc(v):
-            #v = torch.nn.functional.pad(v, (1, 1, 1, 1), mode="replicate")
+            v = torch.nn.functional.pad(v, (1, 1, 1, 1), mode="replicate")
             return torch.nn.functional.conv2d(v, w)
 
         mu_x, mu_y = loc(x), loc(y)
@@ -224,11 +224,52 @@ class NSIM_mean(torch.nn.Module):
         return -torch.mean(x)
 
 class SVR_MOS(torch.nn.Module):
-    def __init__(self):
+    """libsvm nu-SVR (RBF) mapping a 32-band fvnsim vector to MOS-LQO."""
+
+    def __init__(self, model_path="visqol/model/libsvm_nu_svr_model.txt", n_feat=32):
         super().__init__()
+        coef, sv, gamma, rho = self._parse(model_path, n_feat)
+        self.gamma, self.rho = gamma, rho
+        self.register_buffer("sv_coef", torch.from_numpy(coef), persistent=False)  # (n_sv,)
+        self.register_buffer("sv", torch.from_numpy(sv), persistent=False)         # (n_sv, n_feat)
+
+    @staticmethod
+    def _parse(path, n_feat):
+        gamma = rho = None
+        coef, sv = [], []
+        with open(path) as f:
+            for line in f:                       # header
+                tok = line.split()
+                if not tok:
+                    continue
+                if tok[0] == "gamma":
+                    gamma = float(tok[1])
+                elif tok[0] == "rho":
+                    rho = float(tok[1])
+                elif tok[0] == "SV":
+                    break
+            for line in f:                       # support vectors
+                tok = line.split()
+                if not tok:
+                    continue
+                coef.append(float(tok[0]))
+                vec = np.zeros(n_feat, dtype=np.float64)
+                for item in tok[1:]:
+                    i, v = item.split(":")
+                    vec[int(i) - 1] = float(v)
+                sv.append(vec)
+        return np.asarray(coef, dtype=np.float64), np.stack(sv), gamma, rho
+
+    def predict(self, fvnsim):
+        """(B, n_feat) fvnsim -> (B,) MOS-LQO"""
+        sv = self.sv.to(fvnsim.dtype)
+        d2 = (fvnsim.unsqueeze(1) - sv.unsqueeze(0)).pow(2).sum(-1)   # (B, n_sv)
+        k = torch.exp(-self.gamma * d2)
+        return k @ self.sv_coef.to(fvnsim.dtype) - self.rho
 
     def forward(self, x):
-        pass
+        """(B, T_in_patches, chan, Plen) NSIM map -> (B,) MOS-LQO"""
+        return self.predict(x.mean(dim=(-1, -3)))
 
 class poly_MOS(torch.nn.Module):
     def __init__(self):
