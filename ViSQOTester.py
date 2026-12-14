@@ -34,7 +34,7 @@ if __name__=="__main__":
     vlosst = vl.ViSQOLoss_t()
     vlossf = vl.ViSQOLoss_f()
 
-    raw, fs = torchaudio.load('sample_long.wav')
+    raw, fs = torchaudio.load('sample_long2.wav')
     dist = torch.clone(raw)
     
     if BITC:
@@ -154,3 +154,10 @@ if __name__=="__main__":
 
     print(f"\nreference moslqo {similarity_result.moslqo:.4f}")
     print("fv_ref:", fv_ref.squeeze())
+
+    print(raw.shape[-1], raw.shape[-1] / fs)
+
+    # --- rem calc check ---------------------------------------------------------
+    print(f'Ggram_t.shape[-1]: {Ggram_t.shape[-1]}')
+    print(f'vlosst.patchify(Ggram_t).shape[1]: {vlosst.patchify(Ggram_t).shape[1]}')
+    print(f'len(similarity_result.patch_sims): {len(similarity_result.patch_sims)}')

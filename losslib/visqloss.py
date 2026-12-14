@@ -61,7 +61,7 @@ def gammatone_filterbank_matrix(fs, nfft, n_chan, f_min=50.0, f_max=None, order=
     return resp.astype(np.float32)
 
 class ViSQOLoss(torch.nn.Module):
-    def __init__(self, fs=48000, mode=0):
+    def __init__(self, fs=48000, mode=0, patching='loss'):
         super().__init__()
         self.fs = fs
         self.nfft = int(round(0.080 * fs))
@@ -85,6 +85,18 @@ class ViSQOLoss(torch.nn.Module):
             case _:
                 raise Exception("Error: Unknown NSIM to MOS mode specified")
 
+        match patching:
+            case 'ref':
+                self.Pstart, self.Pmargin = 14, 2
+            case 'loss':
+                self.Pstart, self.Pmargin = 0, 0
+            case _:
+                if (type(patching)==list or type(patching)==tuple) and len(patching)==2 and type(patching[0])==type(patching[1]) and type(patching[0])==int:
+                    self.Pstart, self.Pmargin = patching[0], patching[1]
+                    self.Pstart, self.Pmargin = patching['Pstart'], patching['Pmargin']
+                else:
+                    raise Exception('Error: Provided patching value not valid!')
+                
     def forward(self, predictions, targets):
         """
         Args:
@@ -141,11 +153,16 @@ class ViSQOLoss(torch.nn.Module):
     def _gtone(self, x):
         raise NotImplementedError
 
-    def patchify(self, G, Plen=30, Phop=None):
+    def patchify(self, G, Plen=30, Phop=None, center=True):
         """(B, chan, T_in_frames) -> (B, T_in_patches, chan, Plen)"""
         Phop = Plen if Phop is None else Phop
-        if G.shape[-1] < Plen:
-            raise ValueError(f"need at least {Plen} frames, got {G.shape[-1]}")
+        F = G.shape[-1]
+        if F < Plen:
+            raise ValueError(f"need at least {Plen} frames, got {F}")
+        if center:      # make sure the patch grid is centered (like reference)
+            n = (F - Plen) // Phop + 1          # n of patches
+            rem = F - ((n - 1) * Phop + Plen)   # n of samples to remove (total)
+            G = G[..., (rem + 1) // 2:]         # remove first few samples
         return G.unfold(-1, Plen, Phop).movedim(-2, -3) # movedim to make it (..., chan, Plen)
 
     def calc_NSIM(self, p, t, L=None):
@@ -166,13 +183,12 @@ class ViSQOLoss(torch.nn.Module):
         var_y = torch.clamp(loc(y * y) - mu_y2, min=0.0)
         cov = loc(x * y) - mu_xy
 
-        #Lb = L.repeat_interleave(P).reshape(-1, 1, 1, 1)
-        #C1 = (0.01 * Lb) ** 2
-        #C3 = (0.03 * Lb) ** 2
-        # the 2015 and 2017 papers were a little shaky on whether they mean C1/C3 or K1/K3
-        # from experiment it seems they actually mean C1/C3
-        C1 = 0.01
-        C3 = 0.03
+        # the 2015 paper's form is right, including the /2 on C3, but the reference
+        # hardcodes intensity_range = 1.0 (neurogram_similiarity_index_measure.h:44),
+        # so both collapse to constants independent of the spectrogram's range
+        intensity_range = 1.0
+        C1 = (0.01 * intensity_range) ** 2          # 1e-4
+        C3 = (0.03 * intensity_range) ** 2 / 2      # 4.5e-4
 
         lum = (2 * mu_xy + C1) / (mu_x2 + mu_y2 + C1)
         stru = (cov + C3) / (torch.sqrt(var_x * var_y + 1e-12) + C3)
@@ -194,7 +210,8 @@ class ViSQOLoss_f(ViSQOLoss):
         )
         P_xx = X.real ** 2 + X.imag ** 2
         Ggram = torch.einsum("cb,...bt->...ct", self.gt_mat.to(P_xx.dtype), P_xx)
-        Ggram_log = 10*torch.log10(torch.clamp(Ggram, min=1e-12))
+        # reference converts the RMS, not the power: 10*log10(sqrt(P)) == 5*log10(P)
+        Ggram_log = 5*torch.log10(torch.clamp(Ggram, min=1e-12))
         return Ggram_log
 
 class ViSQOLoss_t(ViSQOLoss):
@@ -211,10 +228,9 @@ class ViSQOLoss_t(ViSQOLoss):
                 y, self.a_coeffs.to(y.dtype), self.b_coeffs[k].to(y.dtype),
                 clamp=False, batching=True,
             )
-        pad = self.nfft//2
-        y2 = torch.nn.functional.pad(y ** 2, (pad, pad), mode="reflect")    # padding only to match frequency domain shape
-        Ggram = y2.unfold(-1, self.nfft, self.nstep).mean(dim=-1)   # (B, chan, T_in_frames)
-        return 10*torch.log10(torch.clamp(Ggram, min=1e-12))
+        Ggram = (y**2).unfold(-1, self.nfft, self.nstep).mean(dim=-1)   # (B, chan, T_in_frames)
+        # reference converts the RMS, not the power: 10*log10(sqrt(P)) == 5*log10(P)
+        return 5*torch.log10(torch.clamp(Ggram, min=1e-12))
 
 class NSIM_mean(torch.nn.Module):
     def __init__(self):
