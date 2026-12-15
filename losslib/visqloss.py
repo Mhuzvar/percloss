@@ -67,6 +67,8 @@ class ViSQOLoss(torch.nn.Module):
         self.nfft = int(round(0.080 * fs))
         self.nstep = int(round(0.020 * fs))
         self.gtonechan = 32
+        self.floor_abs = -45
+        self.floor_rel = 45
 
         self.nsim_wlen, self.nsim_sigma = 3, 0.5
         d = torch.arange(self.nsim_wlen) - self.nsim_wlen // 2
@@ -87,12 +89,13 @@ class ViSQOLoss(torch.nn.Module):
 
         match patching:
             case 'ref':
-                self.Pstart, self.Pmargin = 14, 2
+                self.Pstart, self.Pmargin = None, 2
             case 'loss':
                 self.Pstart, self.Pmargin = 0, 0
             case _:
                 if (type(patching)==list or type(patching)==tuple) and len(patching)==2 and type(patching[0])==type(patching[1]) and type(patching[0])==int:
                     self.Pstart, self.Pmargin = patching[0], patching[1]
+                elif type(patching)==dict and 'Pstart' in patching.keys() and 'Pmargin' in patching.keys():
                     self.Pstart, self.Pmargin = patching['Pstart'], patching['Pmargin']
                 else:
                     raise Exception('Error: Provided patching value not valid!')
@@ -144,25 +147,35 @@ class ViSQOLoss(torch.nn.Module):
         Ggram_p = self._gtone(p)
         Ggram_t = self._gtone(t)
 
-        floor = Ggram_t.amin(dim=(-2, -1), keepdim=True)
-        Ggram_p_log = torch.clamp(Ggram_p, min=floor) - floor
-        Ggram_t_log = Ggram_t - floor
+        # absolute floor
+        Ggram_p = torch.clamp(Ggram_p, min=self.floor_abs)
+        Ggram_t = torch.clamp(Ggram_t, min=self.floor_abs)
+        # per-frame floor
+        ff_p = Ggram_p.amax(dim=-2, keepdim=True)
+        ff_t = Ggram_t.amax(dim=-2, keepdim=True)
+        frame_floor = torch.maximum(ff_p, ff_t).detach() - self.floor_rel
+        Ggram_p = torch.maximum(Ggram_p, frame_floor)
+        Ggram_t = torch.maximum(Ggram_t, frame_floor)
 
-        return Ggram_p_log, Ggram_t_log
+        # shift so absolute min is at 0
+        f_p = Ggram_p.amin(dim=(-2, -1), keepdim=True)
+        f_t = Ggram_t.amin(dim=(-2, -1), keepdim=True)
+        floor = torch.minimum(f_p, f_t).detach()
+
+        return Ggram_p - floor, Ggram_t - floor
 
     def _gtone(self, x):
         raise NotImplementedError
 
-    def patchify(self, G, Plen=30, Phop=None, center=True):
+    def patchify(self, G, Plen=30, Phop=None):
         """(B, chan, T_in_frames) -> (B, T_in_patches, chan, Plen)"""
+        Pstart = Plen // 2 - 1 if self.Pstart is None else self.Pstart
         Phop = Plen if Phop is None else Phop
         F = G.shape[-1]
-        if F < Plen:
-            raise ValueError(f"need at least {Plen} frames, got {F}")
-        if center:      # make sure the patch grid is centered (like reference)
-            n = (F - Plen) // Phop + 1          # n of patches
-            rem = F - ((n - 1) * Phop + Plen)   # n of samples to remove (total)
-            G = G[..., (rem + 1) // 2:]         # remove first few samples
+        n = (F - Pstart - Plen - self.Pmargin) // Phop + 1          # n of patches
+        if n < 1:
+            raise ValueError(f"need at least {Pstart + Plen + self.Pmargin} frames, got {F}")
+        G = G[..., Pstart:Pstart + (n-1)*Phop + Plen]
         return G.unfold(-1, Plen, Phop).movedim(-2, -3) # movedim to make it (..., chan, Plen)
 
     def calc_NSIM(self, p, t, L=None):
@@ -197,8 +210,8 @@ class ViSQOLoss(torch.nn.Module):
         return nsim.reshape(B, P, *nsim.shape[-2:])
 
 class ViSQOLoss_f(ViSQOLoss):
-    def __init__(self, fs=48000, mode=0):
-        super().__init__(fs, mode)
+    def __init__(self, fs=48000, mode=0, patching='loss'):
+        super().__init__(fs, mode, patching)
         gt_mat = gammatone_filterbank_matrix(self.fs, self.nfft, self.gtonechan, f_min=50)
         self.register_buffer("gt_mat", torch.from_numpy(gt_mat), persistent=False)
         self.register_buffer("window", torch.hann_window(self.nfft), persistent=False)
@@ -215,8 +228,8 @@ class ViSQOLoss_f(ViSQOLoss):
         return Ggram_log
 
 class ViSQOLoss_t(ViSQOLoss):
-    def __init__(self, fs=48000, mode=0):
-        super().__init__(fs, mode)
+    def __init__(self, fs=48000, mode=0, patching='loss'):
+        super().__init__(fs, mode, patching)
         b, a = erb_gammatone_coeffs(fs, self.gtonechan, f_min=50)
         self.register_buffer("b_coeffs", torch.from_numpy(b), persistent=False)
         self.register_buffer("a_coeffs", torch.from_numpy(a), persistent=False)

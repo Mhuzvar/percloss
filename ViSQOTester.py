@@ -31,8 +31,8 @@ if __name__=="__main__":
     msg = 'Now playing distorted version with the following effects:\n'
     bitd = 4
 
-    vlosst = vl.ViSQOLoss_t()
-    vlossf = vl.ViSQOLoss_f()
+    vlosst = vl.ViSQOLoss_t(patching='ref')
+    vlossf = vl.ViSQOLoss_f(patching='ref')
 
     raw, fs = torchaudio.load('sample_long2.wav')
     dist = torch.clone(raw)
